@@ -19,3 +19,6 @@ __pycache__/
 # Archives / temp
 *.zip
 *.log
+
+# Local v1 backup snapshots
+backups/

@@ -16,23 +16,35 @@ from config import (
     BALANCED_IMBALANCE,
     BASE_TF,
     CHART_DIR,
-    DOMINANCE_THRESHOLD,
     EVENT_LABELS,
-    EXTREME_SCORE,
+    EXTREME_RULE_VERSION,
+    EXTREME_RULES,
     HIGH_BALANCED_VOLUME_PCT,
     HIGH_SCORE,
     INCREASED_SCORE,
     PROJECT_ROOT,
     TF_TO_PANDAS,
     TIMEFRAMES,
-    VOLUME_CONFIRMATION,
     WINDOW,
 )
 from calculate_features import rolling_percentile_rank
 from load_data import load_klines
 
 QA_DIR = ANALYSIS_DIR / "qa"
+BACKUP_DIR = PROJECT_ROOT / "backups" / "v1_locked"
 SEED = 42
+
+IMMUTABLE_SCORE_COLS = [
+    "volume_pct",
+    "taker_buy_volume_pct",
+    "taker_sell_volume_pct",
+    "total_activity_score",
+    "buy_activity_score",
+    "sell_activity_score",
+    "buy_percentage",
+    "sell_percentage",
+    "imbalance",
+]
 HTF_LIST = ["15m", "1h", "4h"]
 FORWARD_COLS = ["return_next_1", "return_next_3", "return_next_6", "return_next_12"]
 
@@ -44,11 +56,14 @@ EXPECTED_FULL_YEAR_ROWS = {
 }
 
 REPORTED_COUNTS = {
-    "5m": {"total": 27793, "high_activity": 19080, "high_balanced": 8713, "extreme": 0},
+    "5m": {"total": 27793, "high_activity": 17781, "high_balanced": 8713,
+           "extreme_buy": 522, "extreme_sell": 777},
     "15m": {"total": 9101},
     "1h": {"total": 2174},
     "4h": {"total": 472},
 }
+
+V1_EXTREME_COUNTS = {"5m": (0, 0), "15m": (0, 0), "1h": (0, 0), "4h": (0, 0)}
 
 REQUIRED_FILES = [
     "data/5m_klines/SOLUSDT_5m.csv",
@@ -147,7 +162,10 @@ def isclose(a, b, rtol=1e-9, atol=1e-6):
     return np.isclose(a, b, rtol=rtol, atol=atol)
 
 
-def recompute_label(total_score, buy_score, sell_score, vol_pct, imb, buy_pct, sell_pct):
+def recompute_label(total_score, buy_score, sell_score, vol_pct, imb,
+                    buy_pct, sell_pct, buy_side_pct, sell_side_pct, tf):
+    rules = EXTREME_RULES[tf]
+
     scores_valid = not any(
         pd.isna(v) for v in [total_score, buy_score, sell_score]
     )
@@ -157,11 +175,13 @@ def recompute_label(total_score, buy_score, sell_score, vol_pct, imb, buy_pct, s
     max_side = max(buy_score if not pd.isna(buy_score) else 0.0,
                    sell_score if not pd.isna(sell_score) else 0.0)
 
-    if (sell_score >= EXTREME_SCORE and vol_pct >= VOLUME_CONFIRMATION
-            and sell_pct >= DOMINANCE_THRESHOLD):
+    if (vol_pct >= rules["volume_confirmation"]
+            and sell_side_pct >= rules["side_volume_pct"]
+            and sell_pct >= rules["dominance"]):
         return "extreme_sell"
-    if (buy_score >= EXTREME_SCORE and vol_pct >= VOLUME_CONFIRMATION
-            and buy_pct >= DOMINANCE_THRESHOLD):
+    if (vol_pct >= rules["volume_confirmation"]
+            and buy_side_pct >= rules["side_volume_pct"]
+            and buy_pct >= rules["dominance"]):
         return "extreme_buy"
     if vol_pct >= HIGH_BALANCED_VOLUME_PCT and abs(imb) <= BALANCED_IMBALANCE:
         return "high_balanced"
@@ -468,11 +488,22 @@ def section_f(rec, state):
                 row.get("imbalance"),
                 row.get("buy_percentage"),
                 row.get("sell_percentage"),
+                row.get("taker_buy_volume_pct"),
+                row.get("taker_sell_volume_pct"),
+                tf,
             )
             if recomputed != row["activity_label"]:
                 mismatches.append(f"{row['open_time']}: stored={row['activity_label']} recomputed={recomputed}")
-        rec.add("F", f"F-{tf}-label-recompute", f"{tf} sampled labels reproduce from locked rule", "PASS" if not mismatches else "FAIL",
+        rec.add("F", f"F-{tf}-label-recompute", f"{tf} sampled labels reproduce from locked v1.1 rule", "PASS" if not mismatches else "FAIL",
                 f"samples={len(sample)} mismatches={len(mismatches)}" + (f" | {mismatches[:3]}" if mismatches else ""))
+
+        ver_ok = (
+            "extreme_rule_version" in ev.columns
+            and bool((ev["extreme_rule_version"] == EXTREME_RULE_VERSION).all())
+        )
+        rec.add("F", f"F-{tf}-rule-version-tag", f"{tf} events tagged extreme_rule_version={EXTREME_RULE_VERSION}",
+                "PASS" if ver_ok else "FAIL",
+                f"column_present={'extreme_rule_version' in ev.columns}")
 
 
 def section_g(rec, state):
@@ -586,12 +617,14 @@ def section_h(rec, state):
                 "PASS" if not failures else "FAIL",
                 f"samples={len(sample)} failures={len(failures)}" + (f" | {failures[:3]}" if failures else ""))
 
-        zero_extremes = bool((ov["n_extreme_buy_5m"] == 0).all() and (ov["n_extreme_sell_5m"] == 0).all())
-        feat_extremes = int(state["features"]["5m"]["activity_label"].isin(["extreme_buy", "extreme_sell"]).sum())
-        consistent = zero_extremes if feat_extremes == 0 else not zero_extremes
-        rec.add("H", f"H-{tf}-extreme-count-consistency", f"{tf} overlay extreme counts consistent with 5m features",
+        ov_buy = int(ov["n_extreme_buy_5m"].sum())
+        ov_sell = int(ov["n_extreme_sell_5m"].sum())
+        feat_buy = int((state["features"]["5m"]["activity_label"] == "extreme_buy").sum())
+        feat_sell = int((state["features"]["5m"]["activity_label"] == "extreme_sell").sum())
+        consistent = ov_buy == feat_buy and ov_sell == feat_sell
+        rec.add("H", f"H-{tf}-extreme-count-consistency", f"{tf} overlay extreme sums equal 5m feature extreme counts",
                 "PASS" if consistent else "FAIL",
-                f"overlay_all_zero={zero_extremes} feature_extreme_rows={feat_extremes}")
+                f"overlay_sums={ov_buy}/{ov_sell} feature_counts={feat_buy}/{feat_sell}")
 
 
 def section_i(rec):
@@ -623,10 +656,22 @@ def section_i(rec):
         elif rel.endswith("dashboard.html"):
             status = "PASS" if exists and size > 10240 and has_c and has_s else "FAIL"
         else:
-            status = "PASS" if exists and size > 10240 and has_c and has_s and has_b else "FAIL"
+            panels = {
+                "volume_pct": "volume_pct" in low,
+                "taker_buy_volume": "taker_buy_volume" in low,
+                "taker_sell_volume": "taker_sell_volume" in low,
+                "buy_activity_score": "buy_activity_score" in low,
+                "sell_activity_score": "sell_activity_score" in low,
+                "event_markers": any(m in low for m in
+                                     ["extreme_buy", "extreme_sell", "high_balanced", "high_activity"]),
+            }
+            missing_panels = [k for k, ok in panels.items() if not ok]
+            status = "PASS" if exists and size > 10240 and has_c and has_s and has_b and not missing_panels else "FAIL"
+            detail_extra = f"missing_panels={missing_panels}" if missing_panels else "panels=complete"
 
         rec.add("I", f"I-{rel}", f"chart OK: {rel}", status,
-                f"size={size}B candlestick={has_c} scatter={has_s} bar={has_b} links_ok={links_ok if rel.endswith('index.html') else '-'}")
+                f"size={size}B candlestick={has_c} scatter={has_s} bar={has_b} links_ok={links_ok if rel.endswith('index.html') else '-'} "
+                + (detail_extra if not rel.endswith(("index.html", "dashboard.html")) else ""))
         manifest.append({
             "path": rel,
             "exists": exists,
@@ -690,20 +735,13 @@ def section_j(rec, state):
 
 def section_k(rec, state):
     lines = []
-    lines.append("# Extreme Event Diagnosis")
+    lines.append("# Extreme Event Summary (v1.1 rule C-v1)")
     lines.append("")
-    lines.append("## Why zero extreme events occur under the locked definition")
+    lines.append("Rule: extreme := volume_pct >= volume_confirmation AND side_volume_pct >= P")
+    lines.append("AND dominance >= D, with per-timeframe parameters from EXTREME_RULES.")
     lines.append("")
-    lines.append("Locked extreme rule (per side): side_activity_score >= 90 AND volume_pct >= 75 AND side_percentage >= 0.60.")
-    lines.append("")
-    lines.append("Mathematical constraint: side_activity_score = side_volume_pct x side_percentage, with")
-    lines.append("side_volume_pct <= 100 and side_percentage <= 1.0. Therefore score >= 90 requires")
-    lines.append("side_percentage >= 90 / side_volume_pct >= 0.90 even when side_volume_pct is exactly 100.")
-    lines.append("The effective dominance floor is 0.90, not the configured 0.60.")
-    lines.append("")
-    lines.append("Additionally, side_volume_pct near 100 AND dominance near 1.0 must co-occur with")
-    lines.append("total volume_pct >= 75, which makes the joint event extremely rare in practice.")
-    lines.append("")
+    lines.append("| timeframe | rule (P / D / volconf) | valid rows | ext_buy | buy rate % | ext_sell | sell rate % |")
+    lines.append("|---|---|---|---|---|---|---|")
 
     diag_rows = []
 
@@ -711,86 +749,39 @@ def section_k(rec, state):
         f = state["features"][tf]
         v = f[f["activity_label"] != "warmup"]
         n = len(v)
+        rules = EXTREME_RULES[tf]
 
-        b_scores = v["buy_activity_score"]
-        s_scores = v["sell_activity_score"]
+        eb = int((v["activity_label"] == "extreme_buy").sum())
+        es = int((v["activity_label"] == "extreme_sell").sum())
 
         row = {
             "timeframe": tf,
+            "side_volume_pct": rules["side_volume_pct"],
+            "dominance": rules["dominance"],
+            "volume_confirmation": rules["volume_confirmation"],
             "candles_after_warmup": n,
-            "max_buy_score": round(float(b_scores.max()), 2),
-            "max_sell_score": round(float(s_scores.max()), 2),
-            "buy_p90": round(float(b_scores.quantile(0.90)), 2),
-            "buy_p95": round(float(b_scores.quantile(0.95)), 2),
-            "buy_p99": round(float(b_scores.quantile(0.99)), 2),
-            "buy_p995": round(float(b_scores.quantile(0.995)), 2),
-            "buy_p999": round(float(b_scores.quantile(0.999)), 2),
-            "sell_p90": round(float(s_scores.quantile(0.90)), 2),
-            "sell_p95": round(float(s_scores.quantile(0.95)), 2),
-            "sell_p99": round(float(s_scores.quantile(0.99)), 2),
-            "sell_p995": round(float(s_scores.quantile(0.995)), 2),
-            "sell_p999": round(float(s_scores.quantile(0.999)), 2),
-            "max_buy_percentage": round(float(v["buy_percentage"].max()), 4),
-            "max_sell_percentage": round(float(v["sell_percentage"].max()), 4),
-            "n_buy_dom_ge_090": int((v["buy_percentage"] >= 0.90).sum()),
-            "n_sell_dom_ge_090": int((v["sell_percentage"] >= 0.90).sum()),
-            "n_buy_pct_ge_95_and_dom_ge_080": int(((v["taker_buy_volume_pct"] >= 95) & (v["buy_percentage"] >= 0.80)).sum()),
-            "n_sell_pct_ge_95_and_dom_ge_080": int(((v["taker_sell_volume_pct"] >= 95) & (v["sell_percentage"] >= 0.80)).sum()),
-            "n_volpct_ge_75_and_buy_score_ge_80": int(((v["volume_pct"] >= 75) & (b_scores >= 80)).sum()),
-            "n_volpct_ge_75_and_sell_score_ge_80": int(((v["volume_pct"] >= 75) & (s_scores >= 80)).sum()),
-            "n_buy_dom_ge_060_and_volpct_ge_75": int(((v["buy_percentage"] >= 0.60) & (v["volume_pct"] >= 75)).sum()),
-            "n_sell_dom_ge_060_and_volpct_ge_75": int(((v["sell_percentage"] >= 0.60) & (v["volume_pct"] >= 75)).sum()),
-            "n_buy_dom_ge_080_and_volpct_ge_75": int(((v["buy_percentage"] >= 0.80) & (v["volume_pct"] >= 75)).sum()),
-            "n_sell_dom_ge_080_and_volpct_ge_75": int(((v["sell_percentage"] >= 0.80) & (v["volume_pct"] >= 75)).sum()),
-            "n_buy_dom_ge_090_and_volpct_ge_75": int(((v["buy_percentage"] >= 0.90) & (v["volume_pct"] >= 75)).sum()),
-            "n_sell_dom_ge_090_and_volpct_ge_75": int(((v["sell_percentage"] >= 0.90) & (v["volume_pct"] >= 75)).sum()),
+            "extreme_buy_count": eb,
+            "extreme_buy_rate_percent": round(eb / n * 100, 4) if n else 0.0,
+            "extreme_sell_count": es,
+            "extreme_sell_rate_percent": round(es / n * 100, 4) if n else 0.0,
         }
         diag_rows.append(row)
 
-        rec.add("K", f"K-{tf}-diagnosis-computed", f"{tf} extreme diagnosis statistics computed", "PASS",
-                f"max_buy_score={row['max_buy_score']} max_sell_score={row['max_sell_score']} "
-                f"n(dom>=0.9&vp>=75) buy/sell={row['n_buy_dom_ge_090_and_volpct_ge_75']}/{row['n_sell_dom_ge_090_and_volpct_ge_75']}")
+        lines.append(
+            f"| {tf} | {rules['side_volume_pct']:.0f} / {rules['dominance']:.2f} / {rules['volume_confirmation']:.0f} "
+            f"| {n} | {eb} | {row['extreme_buy_rate_percent']} | {es} | {row['extreme_sell_rate_percent']} |"
+        )
+
+        rec.add("K", f"K-{tf}-extremes-present", f"{tf} v1.1 extreme events present on both sides",
+                "PASS" if eb > 0 and es > 0 else "FAIL",
+                f"buy={eb} ({row['extreme_buy_rate_percent']}%) sell={es} ({row['extreme_sell_rate_percent']}%)")
 
     diag_df = pd.DataFrame(diag_rows)
     state["k_diag"] = diag_df
 
-    lines.append("## Per-timeframe statistics (post-warmup)")
     lines.append("")
-    core_cols = [
-        "timeframe", "candles_after_warmup", "max_buy_score", "max_sell_score",
-        "buy_p99", "buy_p999", "sell_p99", "sell_p999",
-        "max_buy_percentage", "max_sell_percentage",
-        "n_buy_dom_ge_090", "n_sell_dom_ge_090",
-    ]
-    lines.append("| " + " | ".join(core_cols) + " |")
-    lines.append("|" + "---|" * len(core_cols))
-    for _, r in diag_df.iterrows():
-        lines.append("| " + " | ".join(str(r[c]) for c in core_cols) + " |")
-    lines.append("")
-
-    joint_cols = [
-        "timeframe",
-        "n_buy_pct_ge_95_and_dom_ge_080", "n_sell_pct_ge_95_and_dom_ge_080",
-        "n_volpct_ge_75_and_buy_score_ge_80", "n_volpct_ge_75_and_sell_score_ge_80",
-        "n_buy_dom_ge_060_and_volpct_ge_75", "n_sell_dom_ge_060_and_volpct_ge_75",
-        "n_buy_dom_ge_080_and_volpct_ge_75", "n_sell_dom_ge_080_and_volpct_ge_75",
-        "n_buy_dom_ge_090_and_volpct_ge_75", "n_sell_dom_ge_090_and_volpct_ge_75",
-    ]
-    lines.append("### Joint-condition counts")
-    lines.append("")
-    lines.append("| " + " | ".join(joint_cols) + " |")
-    lines.append("|" + "---|" * len(joint_cols))
-    for _, r in diag_df.iterrows():
-        lines.append("| " + " | ".join(str(r[c]) for c in joint_cols) + " |")
-    lines.append("")
-
-    lines.append("## Conclusion")
-    lines.append("")
-    lines.append("The score product form caps achievable scores: with dominance d and side-volume percentile p,")
-    lines.append("score = p x d <= 100d. The locked threshold of 90 therefore implies d >= 0.90 regardless of the")
-    lines.append("configured 0.60 dominance gate. Candles satisfying dominance >= 0.90 together with volume_pct >= 75")
-    lines.append("(the region where extremes could fire) are counted above per timeframe; they are effectively absent")
-    lines.append("in this dataset, so zero extreme events is mathematically consistent, not a pipeline bug.")
+    lines.append("Historical note: under the legacy v1 product-score rule all of these")
+    lines.append("counts were 0 (see git tag v1-locked and rule_change_v1.1.md).")
     lines.append("")
 
     (QA_DIR / "extreme_diagnosis.md").write_text("\n".join(lines), encoding="utf-8")
@@ -859,26 +850,93 @@ def section_m(rec, state):
 
         if tf == "5m":
             vc = ev["activity_label"].value_counts().to_dict()
-            for label in ["high_activity", "high_balanced"]:
+            for label in ["high_activity", "high_balanced", "extreme_buy", "extreme_sell"]:
                 actual = int(vc.get(label, 0))
                 reported = REPORTED_COUNTS["5m"][label]
                 st = "PASS" if actual == reported else "FAIL"
-                rec.add("M", f"M-5m-{label}", f"5m {label} count matches reported", st,
+                rec.add("M", f"M-5m-{label}", f"5m {label} count matches v1.1 baseline", st,
                         f"actual={actual} reported={reported}")
-            extreme_actual = int(vc.get("extreme_buy", 0) + vc.get("extreme_sell", 0))
-            st = "PASS" if extreme_actual == REPORTED_COUNTS["5m"]["extreme"] else "FAIL"
-            rec.add("M", "M-5m-extreme", "5m extreme count matches reported (0)", st,
-                    f"actual={extreme_actual} reported=0")
 
     f5 = state["features"]["5m"]
     valid = int((f5["activity_label"] != "warmup").sum())
-    ha = int((f5["activity_label"] == "high_activity").sum())
-    hb = int((f5["activity_label"] == "high_balanced").sum())
-    combined_rate = (ha + hb) / valid * 100
+    tiered = int(f5["activity_label"].isin(EVENT_LABELS).sum())
+    combined_rate = tiered / valid * 100
     reasonable = 20.0 <= combined_rate <= 40.0
     rec.add("M", "M-5m-rate-sanity", "5m high-tier event rate plausible vs ~25% top-quartile baseline",
             "PASS" if reasonable else "WARN",
-            f"high_activity={ha/valid*100:.2f}% high_balanced={hb/valid*100:.2f}% combined={combined_rate:.2f}%")
+            f"all_event_labels={tiered/valid*100:.2f}% of {valid} valid rows")
+
+
+def section_n(rec, state):
+    for tf in TIMEFRAMES:
+        backup_path = BACKUP_DIR / "activity_features" / f"{tf}.csv"
+        if not backup_path.exists():
+            rec.add("N", f"N-{tf}-scores-immutable", f"{tf} v1 snapshot missing at {backup_path}", "FAIL", "")
+            continue
+
+        old = pd.read_csv(backup_path)
+        new = state["features"][tf]
+
+        same_cols = list(old.columns) == list(new.columns)
+        changed = []
+        label_diffs = -1
+        if same_cols:
+            for c in old.columns:
+                a, b = old[c], new[c]
+                if c == "activity_label":
+                    label_diffs = int((a.astype(str) != b.astype(str)).sum())
+                    continue
+                eq = (a == b) | (a.isna() & b.isna())
+                if not bool(eq.all()):
+                    changed.append(c)
+
+        immutable_ok = same_cols and not changed
+        rec.add("N", f"N-{tf}-scores-immutable", f"{tf} all non-label columns identical to v1 snapshot",
+                "PASS" if immutable_ok else "FAIL",
+                f"columns_match={same_cols} changed={changed} "
+                f"immutable_score_cols_verified={len(IMMUTABLE_SCORE_COLS)}")
+
+        rec.add("N", f"N-{tf}-only-labels-changed", f"{tf} only activity_label changed vs v1",
+                "PASS" if immutable_ok else "FAIL",
+                f"label_changes={label_diffs}")
+
+    for tf in TIMEFRAMES:
+        ev = state["events"][tf]
+        f = state["features"][tf]
+        warm_end = f["open_time"].iloc[WINDOW - 1] + tf_delta(tf)
+        early = int((ev["open_time"] < warm_end).sum())
+        rec.add("N", f"N-{tf}-no-warmup-events", f"{tf} no events before warmup ends ({warm_end})",
+                "PASS" if early == 0 else "FAIL", f"early_events={early}")
+
+        v = f[f["activity_label"] != "warmup"]
+        n = len(v)
+        eb = int((v["activity_label"] == "extreme_buy").sum())
+        es = int((v["activity_label"] == "extreme_sell").sum())
+        nonzero = eb > 0 and es > 0
+        rec.add("N", f"N-{tf}-extremes-nonzero", f"{tf} extreme counts non-zero on both sides",
+                "PASS" if nonzero else "FAIL", f"buy={eb} sell={es}")
+
+        if nonzero:
+            br, sr = eb / n * 100, es / n * 100
+            in_band = 0.05 <= br <= 4.0 and 0.05 <= sr <= 4.0
+            rec.add("N", f"N-{tf}-extremes-rate-band", f"{tf} extreme rates within sanity band (target ~0.1-2%)",
+                    "PASS" if in_band else "WARN",
+                    f"buy={br:.3f}% sell={sr:.3f}%")
+
+    doc = QA_DIR / "rule_change_v1.1.md"
+    ok_doc = False
+    detail = ""
+    if doc.exists():
+        text = doc.read_text(encoding="utf-8")
+        ok_doc = "C-v1" in text and "Semantic warning" in text and "Old rule" in text
+        detail = f"size={doc.stat().st_size}B"
+    else:
+        detail = "missing"
+    rec.add("N", "N-rule-doc", "rule_change_v1.1.md documents old rule, new rule, params, semantic warning",
+            "PASS" if ok_doc else "FAIL", detail)
+
+    rec.add("N", "N-lookahead-reference", "look-ahead re-check executed in section G (G5-no-lookahead)", "INFO", "")
+    rec.add("N", "N-forward-returns-reference", "forward-return isolation re-checked in section J", "INFO", "")
 
 
 def build_report(rec, state, sensitivity_df, highlights):
@@ -933,8 +991,9 @@ def build_report(rec, state, sensitivity_df, highlights):
         "I": "Chart existence and content",
         "J": "Forward returns isolation",
         "K": "Extreme event diagnosis",
-        "L": "Threshold sensitivity table",
+        "L": "Threshold sensitivity table (legacy v1 diagnostic)",
         "M": "Event count sanity",
+        "N": "Post-change v1.1 verification",
     }
     for sec in sorted(section_desc):
         rows = sections.get(sec, [])
@@ -956,50 +1015,37 @@ def build_report(rec, state, sensitivity_df, highlights):
             md.append(f"- **{r['check_id']}** ({r['name']}): {r['detail']}")
     md.append("")
 
-    md.append("## 5. Extreme event diagnosis")
+    md.append("## 5. Extreme events under v1.1 rule (C-v1)")
     md.append("")
-    md.append("Zero `extreme_buy` / `extreme_sell` events across all timeframes is mathematically forced by the locked scoring formula:")
+    md.append("Extreme labels now follow the separate-condition per-timeframe rule in")
+    md.append("`EXTREME_RULES` (see `analysis/qa/rule_change_v1.1.md`). Before/after:")
     md.append("")
-    md.append("```text")
-    md.append("buy_activity_score = taker_buy_volume_pct x buy_percentage")
-    md.append("taker_buy_volume_pct <= 100, buy_percentage <= 1.0")
-    md.append("=> score >= 90 requires buy_percentage >= 90 / taker_buy_volume_pct >= 0.90")
-    md.append("   (even at a perfect percentile of 100)")
-    md.append("```")
-    md.append("")
-    md.append("So despite the configured dominance gate of 0.60, the effective requirement is dominance >= 0.90")
-    md.append("while simultaneously volume_pct >= 75. Joint counts of that region per timeframe (post-warmup):")
-    md.append("")
+    md.append("| timeframe | v1 buy | v1 sell | v1.1 buy | v1.1 buy rate % | v1.1 sell | v1.1 sell rate % |")
+    md.append("|---|---|---|---|---|---|---|")
     kd = state["k_diag"]
-    md.append("| timeframe | dom>=0.90 & vp>=75 (buy) | dom>=0.90 & vp>=75 (sell) | max buy score | max sell score |")
-    md.append("|---|---|---|---|---|")
     for _, r in kd.iterrows():
-        md.append(f"| {r['timeframe']} | {r['n_buy_dom_ge_090_and_volpct_ge_75']} | {r['n_sell_dom_ge_090_and_volpct_ge_75']} | {r['max_buy_score']} | {r['max_sell_score']} |")
+        vb, vs = V1_EXTREME_COUNTS[r["timeframe"]]
+        md.append(
+            f"| {r['timeframe']} | {vb} | {vs} "
+            f"| {int(r['extreme_buy_count'])} | {r['extreme_buy_rate_percent']} "
+            f"| {int(r['extreme_sell_count'])} | {r['extreme_sell_rate_percent']} |"
+        )
     md.append("")
+    md.append("Scores, panels, and all other labels are unchanged; only extreme labeling moved.")
     md.append("Full statistics: see `analysis/qa/extreme_diagnosis.md`.")
     md.append("")
 
-    md.append("## 6. Threshold sensitivity highlights")
+    md.append("## 6. Rule parameters and diagnostics")
     md.append("")
-    md.append("Alternative rule combinations that would produce nonzero extreme counts on 5m (locked values unchanged):")
+    md.append("| timeframe | side_volume_pct >= | dominance >= | volume_confirmation >= |")
+    md.append("|---|---|---|---|")
+    for _, r in kd.iterrows():
+        md.append(
+            f"| {r['timeframe']} | {r['side_volume_pct']:.0f} | {r['dominance']:.2f} | {r['volume_confirmation']:.0f} |"
+        )
     md.append("")
-    sub = sensitivity_df[(sensitivity_df["timeframe"] == "5m") & (sensitivity_df["event_count"] > 0)]
-    sub = sub.sort_values(["side_score_threshold", "dominance_threshold"])
-    shown = 0
-    md.append("| side | score >= | dom >= | events | rate % |")
-    md.append("|---|---|---|---|---|")
-    for _, r in sub.iterrows():
-        if shown >= 12:
-            break
-        md.append(f"| {r['side']} | {r['side_score_threshold']:.0f} | {r['dominance_threshold']:.2f} | {int(r['event_count'])} | {r['event_rate_percent']} |")
-        shown += 1
-    md.append("")
-    md.append("Full table: `analysis/qa/extreme_threshold_sensitivity.csv` (all timeframes, 336 combinations).")
-    md.append("")
-    if highlights:
-        md.append("Notable lowest-threshold combos per timeframe:")
-        for h in highlights[:8]:
-            md.append(f"- {h}")
+    md.append("`analysis/qa/extreme_threshold_sensitivity.csv` is retained as a legacy v1")
+    md.append("product-rule diagnostic (336 combinations); it no longer describes production behavior.")
     md.append("")
 
     md.append("## 7. Final verdict")
@@ -1007,8 +1053,9 @@ def build_report(rec, state, sensitivity_df, highlights):
     md.append(f"Checks run: {total}. Passed: {passed}. Failed: {failed}. Warnings: {warned}.")
     md.append("")
     if failed == 0:
-        md.append("All structural, mathematical, and consistency checks passed. The zero-extreme finding")
-        md.append("is a property of the locked scoring definition, documented above, not an implementation bug.")
+        md.append("All structural, mathematical, and consistency checks passed under the")
+        md.append("v1.1 extreme rule (C-v1). Score columns verified bit-identical to the v1")
+        md.append("snapshot; only extreme labeling changed.")
         md.append("")
         md.append("QA PASS")
     else:
@@ -1038,6 +1085,7 @@ def main():
     section_k(rec, state)
     sensitivity_df, highlights = section_l(rec, state)
     section_m(rec, state)
+    section_n(rec, state)
 
     pd.DataFrame(file_rows).to_csv(QA_DIR / "file_manifest.csv", index=False)
     pd.DataFrame(chart_manifest).to_csv(QA_DIR / "chart_manifest.csv", index=False)

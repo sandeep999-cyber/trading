@@ -1,12 +1,20 @@
 {
   "timeframe": "15m",
+  "extreme_rule_version": "C-v1",
+  "extreme_rule": {
+    "side_volume_pct": 90.0,
+    "dominance": 0.58,
+    "volume_confirmation": 75.0
+  },
   "rows": 35136,
   "valid_rows": 34936,
   "label_counts": {
     "normal": 17608,
     "increased_activity": 8227,
-    "high_activity": 5595,
-    "high_balanced": 3506,
+    "high_activity": 4852,
+    "high_balanced": 3154,
+    "extreme_sell": 710,
+    "extreme_buy": 385,
     "warmup": 200
   }
 }

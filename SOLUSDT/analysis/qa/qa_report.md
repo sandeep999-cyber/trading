@@ -1,6 +1,6 @@
 # SOLUSDT Market Activity Pipeline — QA Audit Report
 
-Audit run: 2026-08-24T10:51:32+00:00
+Audit run: 2026-08-24T11:28:23+00:00
 
 ## 1. Project summary
 
@@ -27,79 +27,54 @@ events without look-ahead, builds 5m overlays inside higher-TF candles, and rend
 | C | Resampling integrity | 9 | 9 | 0 | 0 | 0 |
 | D | Percentile engine correctness | 21 | 21 | 0 | 0 | 0 |
 | E | Feature math | 28 | 28 | 0 | 0 | 0 |
-| F | Labels and events | 28 | 28 | 0 | 0 | 0 |
+| F | Labels and events | 32 | 32 | 0 | 0 | 0 |
 | G | Higher-TF context merge | 10 | 10 | 0 | 0 | 0 |
 | H | Overlay correctness | 12 | 12 | 0 | 0 | 0 |
 | I | Chart existence and content | 6 | 6 | 0 | 0 | 0 |
 | J | Forward returns isolation | 9 | 9 | 0 | 0 | 0 |
 | K | Extreme event diagnosis | 4 | 4 | 0 | 0 | 0 |
-| L | Threshold sensitivity table | 1 | 1 | 0 | 0 | 0 |
-| M | Event count sanity | 8 | 8 | 0 | 0 | 0 |
-| **Total** | | **171** | **170** | **0** | **0** | **1** |
+| L | Threshold sensitivity table (legacy v1 diagnostic) | 1 | 1 | 0 | 0 | 0 |
+| M | Event count sanity | 9 | 9 | 0 | 0 | 0 |
+| N | Post-change v1.1 verification | 23 | 21 | 0 | 0 | 2 |
+| **Total** | | **199** | **196** | **0** | **0** | **3** |
 
 ## 4. Failed checks
 
 None.
 
-## 5. Extreme event diagnosis
+## 5. Extreme events under v1.1 rule (C-v1)
 
-Zero `extreme_buy` / `extreme_sell` events across all timeframes is mathematically forced by the locked scoring formula:
+Extreme labels now follow the separate-condition per-timeframe rule in
+`EXTREME_RULES` (see `analysis/qa/rule_change_v1.1.md`). Before/after:
 
-```text
-buy_activity_score = taker_buy_volume_pct x buy_percentage
-taker_buy_volume_pct <= 100, buy_percentage <= 1.0
-=> score >= 90 requires buy_percentage >= 90 / taker_buy_volume_pct >= 0.90
-   (even at a perfect percentile of 100)
-```
+| timeframe | v1 buy | v1 sell | v1.1 buy | v1.1 buy rate % | v1.1 sell | v1.1 sell rate % |
+|---|---|---|---|---|---|---|
+| 5m | 0 | 0 | 522 | 0.4962 | 777 | 0.7385 |
+| 15m | 0 | 0 | 385 | 1.102 | 710 | 2.0323 |
+| 1h | 0 | 0 | 44 | 0.5126 | 159 | 1.8523 |
+| 4h | 0 | 0 | 13 | 0.6513 | 61 | 3.0561 |
 
-So despite the configured dominance gate of 0.60, the effective requirement is dominance >= 0.90
-while simultaneously volume_pct >= 75. Joint counts of that region per timeframe (post-warmup):
-
-| timeframe | dom>=0.90 & vp>=75 (buy) | dom>=0.90 & vp>=75 (sell) | max buy score | max sell score |
-|---|---|---|---|---|
-| 5m | 0 | 0 | 84.92 | 83.56 |
-| 15m | 0 | 0 | 76.02 | 70.36 |
-| 1h | 0 | 0 | 60.86 | 61.23 |
-| 4h | 0 | 0 | 53.08 | 55.57 |
-
+Scores, panels, and all other labels are unchanged; only extreme labeling moved.
 Full statistics: see `analysis/qa/extreme_diagnosis.md`.
 
-## 6. Threshold sensitivity highlights
+## 6. Rule parameters and diagnostics
 
-Alternative rule combinations that would produce nonzero extreme counts on 5m (locked values unchanged):
+| timeframe | side_volume_pct >= | dominance >= | volume_confirmation >= |
+|---|---|---|---|
+| 5m | 95 | 0.65 | 75 |
+| 15m | 90 | 0.58 | 75 |
+| 1h | 88 | 0.55 | 75 |
+| 4h | 90 | 0.52 | 75 |
 
-| side | score >= | dom >= | events | rate % |
-|---|---|---|---|---|
-| buy | 60 | 0.55 | 1594 | 1.5151 |
-| sell | 60 | 0.55 | 2292 | 2.1785 |
-| buy | 60 | 0.60 | 1594 | 1.5151 |
-| sell | 60 | 0.60 | 2292 | 2.1785 |
-| buy | 60 | 0.65 | 995 | 0.9457 |
-| sell | 60 | 0.65 | 1428 | 1.3573 |
-| buy | 60 | 0.70 | 336 | 0.3194 |
-| sell | 60 | 0.70 | 531 | 0.5047 |
-| buy | 60 | 0.80 | 12 | 0.0114 |
-| sell | 60 | 0.80 | 15 | 0.0143 |
-| buy | 65 | 0.55 | 504 | 0.4791 |
-| sell | 65 | 0.55 | 769 | 0.7309 |
-
-Full table: `analysis/qa/extreme_threshold_sensitivity.csv` (all timeframes, 336 combinations).
-
-Notable lowest-threshold combos per timeframe:
-- 5m buy score>=60 dom>=0.55: 1594 events (1.5151%)
-- 5m sell score>=60 dom>=0.55: 2292 events (2.1785%)
-- 5m buy score>=60 dom>=0.60: 1594 events (1.5151%)
-- 15m buy score>=60 dom>=0.55: 83 events (0.2376%)
-- 15m sell score>=60 dom>=0.55: 198 events (0.5668%)
-- 15m buy score>=60 dom>=0.60: 83 events (0.2376%)
-- 1h buy score>=60 dom>=0.55: 1 events (0.0116%)
-- 1h sell score>=60 dom>=0.55: 4 events (0.0466%)
+`analysis/qa/extreme_threshold_sensitivity.csv` is retained as a legacy v1
+product-rule diagnostic (336 combinations); it no longer describes production behavior.
 
 ## 7. Final verdict
 
-Checks run: 171. Passed: 170. Failed: 0. Warnings: 0.
+Checks run: 199. Passed: 196. Failed: 0. Warnings: 0.
 
-All structural, mathematical, and consistency checks passed. The zero-extreme finding
-is a property of the locked scoring definition, documented above, not an implementation bug.
+All structural, mathematical, and consistency checks passed under the
+v1.1 extreme rule (C-v1). Score columns verified bit-identical to the v1
+snapshot; only extreme labeling changed.
 
 QA PASS

@@ -7,6 +7,8 @@ from config import (
     BASE_TF,
     CHART_DIR,
     DROP_INCOMPLETE,
+    EXTREME_RULE_VERSION,
+    EXTREME_RULES,
     OVERLAY_ON_HTF,
     TIMEFRAMES,
     WINDOW,
@@ -54,13 +56,14 @@ def main() -> None:
         df_tf = add_activity_features(df_tf, WINDOW)
 
         # 4. Detect and label activity.
-        df_tf = label_activity(df_tf)
+        df_tf = label_activity(df_tf, tf)
 
         # 5. Save features.
         df_tf.to_csv(tf_dir / "activity_features.csv", index=False)
 
         # 6. Save events.
         ev = extract_events(df_tf)
+        ev["extreme_rule_version"] = EXTREME_RULE_VERSION
         ev.to_csv(tf_dir / "activity_events.csv", index=False)
 
         # 7. Save stats.
@@ -68,6 +71,8 @@ def main() -> None:
 
         stats = {
             "timeframe": tf,
+            "extreme_rule_version": EXTREME_RULE_VERSION,
+            "extreme_rule": EXTREME_RULES[tf],
             "rows": int(len(df_tf)),
             "valid_rows": int((df_tf["activity_label"] != "warmup").sum()),
             "label_counts": {

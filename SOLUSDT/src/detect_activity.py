@@ -3,18 +3,16 @@ import pandas as pd
 
 from config import (
     BALANCED_IMBALANCE,
-    DOMINANCE_THRESHOLD,
     EVENT_LABELS,
-    EXTREME_SCORE,
+    EXTREME_RULES,
     FORWARD_RETURN_BARS,
     HIGH_BALANCED_VOLUME_PCT,
     HIGH_SCORE,
     INCREASED_SCORE,
-    VOLUME_CONFIRMATION,
 )
 
 
-def label_activity(df: pd.DataFrame) -> pd.DataFrame:
+def label_activity(df: pd.DataFrame, tf: str) -> pd.DataFrame:
     """
     Assign one primary activity label per candle.
 
@@ -26,6 +24,14 @@ def label_activity(df: pd.DataFrame) -> pd.DataFrame:
         5. increased_activity
         6. normal
         7. warmup
+
+    Extreme labels use the v1.1 separate-condition rule (EXTREME_RULES):
+        extreme_buy  := volume_pct >= volume_confirmation
+                    and taker_buy_volume_pct >= side_volume_pct
+                    and buy_percentage >= dominance
+        extreme_sell := volume_pct >= volume_confirmation
+                    and taker_sell_volume_pct >= side_volume_pct
+                    and sell_percentage >= dominance
     """
     out = df.copy()
 
@@ -70,20 +76,22 @@ def label_activity(df: pd.DataFrame) -> pd.DataFrame:
         & (out["imbalance"].abs() <= BALANCED_IMBALANCE)
     ] = "high_balanced"
 
-    # Extreme sell.
+    rules = EXTREME_RULES[tf]
+
+    # Extreme sell (v1.1 rule C-v1).
     extreme_sell = (
         valid
-        & (out["sell_activity_score"] >= EXTREME_SCORE)
-        & (out["volume_pct"] >= VOLUME_CONFIRMATION)
-        & (out["sell_percentage"] >= DOMINANCE_THRESHOLD)
+        & (out["volume_pct"] >= rules["volume_confirmation"])
+        & (out["taker_sell_volume_pct"] >= rules["side_volume_pct"])
+        & (out["sell_percentage"] >= rules["dominance"])
     )
 
-    # Extreme buy.
+    # Extreme buy (v1.1 rule C-v1).
     extreme_buy = (
         valid
-        & (out["buy_activity_score"] >= EXTREME_SCORE)
-        & (out["volume_pct"] >= VOLUME_CONFIRMATION)
-        & (out["buy_percentage"] >= DOMINANCE_THRESHOLD)
+        & (out["volume_pct"] >= rules["volume_confirmation"])
+        & (out["taker_buy_volume_pct"] >= rules["side_volume_pct"])
+        & (out["buy_percentage"] >= rules["dominance"])
     )
 
     # Apply directional extremes last so they override other labels.
