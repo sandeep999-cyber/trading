@@ -1,0 +1,9 @@
+{
+  "symbol": "SOLUSDT",
+  "rows": 105408,
+  "negative_volume_rows": 0,
+  "taker_buy_gt_volume_rows": 0,
+  "high_low_inverted_rows": 0,
+  "start_time": "2024-01-01 00:00:00+00:00",
+  "end_time": "2024-12-31 23:55:00+00:00"
+}

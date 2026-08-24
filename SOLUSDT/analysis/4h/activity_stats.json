@@ -1,0 +1,12 @@
+{
+  "timeframe": "4h",
+  "rows": 2196,
+  "valid_rows": 1996,
+  "label_counts": {
+    "normal": 1038,
+    "increased_activity": 486,
+    "high_activity": 263,
+    "high_balanced": 209,
+    "warmup": 200
+  }
+}

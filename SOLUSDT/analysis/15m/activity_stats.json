@@ -1,0 +1,12 @@
+{
+  "timeframe": "15m",
+  "rows": 35136,
+  "valid_rows": 34936,
+  "label_counts": {
+    "normal": 17608,
+    "increased_activity": 8227,
+    "high_activity": 5595,
+    "high_balanced": 3506,
+    "warmup": 200
+  }
+}
