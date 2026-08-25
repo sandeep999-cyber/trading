@@ -1,26 +1,4 @@
-# Raw market data downloads (hundreds of MB)
-SOLUSDT/klines/
-SOLUSDT/aggTrades/
-SOLUSDT/funding/
-SOLUSDT/trades/
-SOLUSDT/open_interest/
-
-# Derived datasets
-SOLUSDT/data/
-SOLUSDT/analysis/**/*.csv
-SOLUSDT/analysis/**/*.png
-SOLUSDT/analysis/aggressive/
-
-# Generated charts (multi-MB HTML)
-SOLUSDT/charts/
-
-# Python
-__pycache__/
-*.py[cod]
-
-# Archives / temp
-*.zip
-*.log
-
-# Local v1 backup snapshots
-backups/
+```
+# Batch files specific to SOLUSDT
+SOLUSDT/*.bat
+```
