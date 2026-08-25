@@ -1,26 +1,67 @@
-# Raw market data downloads (hundreds of MB)
-SOLUSDT/klines/
-SOLUSDT/aggTrades/
-SOLUSDT/funding/
-SOLUSDT/trades/
-SOLUSDT/open_interest/
-
-# Derived datasets
-SOLUSDT/data/
-SOLUSDT/analysis/**/*.csv
-SOLUSDT/analysis/**/*.png
-SOLUSDT/analysis/aggressive/
-
-# Generated charts (multi-MB HTML)
-SOLUSDT/charts/
-
+```
 # Python
 __pycache__/
-*.py[cod]
-
-# Archives / temp
-*.zip
+*.pyc
+*.pyo
+*.pyd
+.Python
+env/
+venv/
+.venv/
+.venv*/
+pip-log.txt
+pip-delete-this-directory.txt
+.tox/
+.coverage
+.coverage.*
+.cache
+nosetests.xml
+coverage.xml
+*.cover
 *.log
+*.pot
+*.pyc
+*.pyo
+*.pyd
+.MF
+tags
+TAGS
+*.tmproj
+*.ctags
+*.sublime-project
+*.sublime-workspace
+.project
+.pydevproject
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+*.tmp
 
-# Local v1 backup snapshots
-backups/
+# Environment variables
+.env
+.env.local
+*.env.*
+
+# Build and distribution artifacts
+dist/
+build/
+*.egg-info/
+
+# Testing
+.coverage*
+htmlcov/
+.pytest_cache/
+.mypy_cache/
+
+# OS generated files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+```
