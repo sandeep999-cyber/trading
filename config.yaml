@@ -1,0 +1,126 @@
+# =============================================================================
+# SOLUSDT Aggressive Trade Analysis Pipeline Configuration
+# =============================================================================
+# All paths are relative to the project root unless absolute.
+# Environment variables can override any value: PIPELINE_<SECTION>_<KEY>
+# Example: PIPELINE_PATHS_PROJECT_ROOT=/custom/path
+
+symbol: "SOLUSDT"
+btc_symbol: "BTCUSDT"
+
+# ---------------------------------------------------------------------------
+# Paths (relative to project root)
+# ---------------------------------------------------------------------------
+paths:
+  agg_trades_dir: "SOLUSDT/aggTrades"
+  klines_dir: "SOLUSDT/klines"
+  open_interest_dir: "SOLUSDT/open_interest/daily"
+  btc_klines_dir: "BTCUSDT/klines"
+  output_dir: "SOLUSDT/analysis/aggressive"
+
+# ---------------------------------------------------------------------------
+# Data Ingestion
+# ---------------------------------------------------------------------------
+data:
+  year: 2024
+  base_timeframe: "1min"        # Primary signal generation timeframe
+  macro_timeframe: "1h"         # Macro trend filter timeframe
+  aggregate_timeframe: "5min"   # Output aggregation for visualization
+  dtype_overrides:
+    price_cols: ["price"]
+    volume_cols: ["quantity"]
+    int_cols: ["agg_trade_id", "first_trade_id", "last_trade_id", "transact_time"]
+  chunk_size: 500_000           # Rows per chunk for memory-constrained reading
+
+# ---------------------------------------------------------------------------
+# Memory Optimization
+# ---------------------------------------------------------------------------
+memory:
+  use_polars: false             # Use polars instead of pandas (requires polars installed)
+  gc_frequency: 1               # Run gc.collect() every N months
+  max_dataframe_mb: 2048        # Warning threshold for DataFrame memory usage
+
+# ---------------------------------------------------------------------------
+# Gap Handling
+# ---------------------------------------------------------------------------
+gap_handling:
+  method: "ffill_bfill"         # Options: ffill, bfill, ffill_bfill, interpolate
+  max_gap_bars: 6               # Maximum consecutive NaN bars before warning
+  fill_value: null              # Value to use for remaining NaN (null = leave as NaN)
+
+# ---------------------------------------------------------------------------
+# Dynamic Notional Thresholds (Phase 2.1)
+# ---------------------------------------------------------------------------
+thresholds:
+  percentile: 99                # Percentile for large trade detection
+  rolling_window_days: 30       # Rolling window for dynamic percentile
+  min_samples: 100              # Minimum trade count in window for valid percentile
+  use_notional: true            # Use USD notional (price * qty) instead of base asset qty
+
+# ---------------------------------------------------------------------------
+# Intraday Seasonality (Phase 2.2)
+# ---------------------------------------------------------------------------
+seasonality:
+  enabled: true
+  volume_zscore_method: "hour_dow"  # Options: hour_dow, hour, dow, rolling_24h
+  min_history_bars: 50              # Min bars of history for hour/dow stats
+  spike_sigma_threshold: 2.5        # Z-score threshold for volume spike
+
+# ---------------------------------------------------------------------------
+# Dual Timeframe Configuration (Phase 2.3)
+# ---------------------------------------------------------------------------
+dual_timeframe:
+  signal_timeframe: "1min"      # Fast TF for order-flow signals
+  macro_filter_timeframe: "1h"  # Slow TF for trend filter
+  output_timeframe: "5min"      # Aggregated output for visualization
+
+# ---------------------------------------------------------------------------
+# Macro Correlation Overlay (Phase 3.1)
+# ---------------------------------------------------------------------------
+macro_filter:
+  enabled: true
+  btc_drop_sigma: 2.0           # BTC drop threshold in sigma to suppress SOL longs
+  btc_lookback_hours: 24        # Rolling window for BTC Z-score
+  suppression_duration_bars: 12 # How many output bars to suppress after trigger
+
+# ---------------------------------------------------------------------------
+# Slippage & TCA Proxy (Phase 3.2)
+# ---------------------------------------------------------------------------
+execution:
+  taker_fee_pct: 0.04           # Exchange taker fee (0.04% = 4 bps)
+  slippage_bps: 5               # Theoretical slippage in basis points
+  min_expected_move_bps: 15     # Minimum expected move to overcome costs
+  round_trip_multiplier: 2      # Multiply one-way cost by this for round-trip
+
+# ---------------------------------------------------------------------------
+# Signal Generation
+# ---------------------------------------------------------------------------
+signals:
+  volume_spike_sigma: 2.5       # Volume spike threshold (seasonality-adjusted)
+  large_trade_min_notional: null # If null, computed dynamically from thresholds
+  imbalance_threshold: 0.3      # Net taker imbalance for directional signal
+  aggression_score_min: 70      # Minimum combined aggression score
+
+# ---------------------------------------------------------------------------
+# Visualization
+# ---------------------------------------------------------------------------
+visualization:
+  chart_dpi: 150
+  default_span_days: 7
+  chart_style: "dark"
+  background_color: "#0e0e1a"
+  panel_background: "#1a1a2e"
+  color_buy: "#00ff88"
+  color_sell: "#ff4444"
+  color_neutral: "#00ccff"
+  color_spike: "#ffaa00"
+  color_btc: "#f7931a"
+
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+logging:
+  level: "INFO"                 # DEBUG, INFO, WARNING, ERROR
+  format: "%(asctime)s | %(levelname)-8s | %(name)s | %(message)s"
+  date_format: "%Y-%m-%d %H:%M:%S"
+  file: null                    # Path to log file (null = stdout only)

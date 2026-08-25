@@ -8,6 +8,8 @@ SOLUSDT/open_interest/
 # Derived datasets
 SOLUSDT/data/
 SOLUSDT/analysis/**/*.csv
+SOLUSDT/analysis/**/*.png
+SOLUSDT/analysis/aggressive/
 
 # Generated charts (multi-MB HTML)
 SOLUSDT/charts/
