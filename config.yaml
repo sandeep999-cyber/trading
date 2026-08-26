@@ -15,7 +15,7 @@ paths:
   agg_trades_dir: "SOLUSDT/aggTrades"
   klines_dir: "SOLUSDT/klines"
   open_interest_dir: "SOLUSDT/open_interest/daily"
-  btc_klines_dir: "BTCUSDT/klines"
+  btc_klines_dir: "BTCUSDT/klines"   # monthly zips live under <dir>/<timeframe>/
   output_dir: "SOLUSDT/analysis/aggressive"
 
 # ---------------------------------------------------------------------------
@@ -53,9 +53,9 @@ gap_handling:
 # ---------------------------------------------------------------------------
 thresholds:
   percentile: 99                # Percentile for large trade detection
-  rolling_window_days: 30       # Rolling window for dynamic percentile
-  min_samples: 100              # Minimum trade count in window for valid percentile
-  use_notional: true            # Use USD notional (price * qty) instead of base asset qty
+  rolling_window_days: 30       # Rolling window (days) for dynamic percentile
+  min_samples: 7                # Min DAYS of history before threshold is valid (warmup)
+  use_notional: true            # Use per-trade USD notional (price * qty), not base qty
 
 # ---------------------------------------------------------------------------
 # Intraday Seasonality (Phase 2.2)
@@ -79,6 +79,7 @@ dual_timeframe:
 # ---------------------------------------------------------------------------
 macro_filter:
   enabled: true
+  auto_download: true           # Auto-download missing BTC klines from Binance Vision
   btc_drop_sigma: 2.0           # BTC drop threshold in sigma to suppress SOL longs
   btc_lookback_hours: 24        # Rolling window for BTC Z-score
   suppression_duration_bars: 12 # How many output bars to suppress after trigger

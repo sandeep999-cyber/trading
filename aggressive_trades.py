@@ -1,4 +1,4 @@
-"""
+﻿"""
 SOLUSDT Aggressive Trade Analysis Pipeline
 ==========================================
 
@@ -25,11 +25,14 @@ import gc
 import io
 import logging
 import sys
+import time as time_mod
+import urllib.error
+import urllib.request
 import zipfile
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Union
 
 import matplotlib
 matplotlib.use("Agg")
@@ -38,7 +41,7 @@ import matplotlib.dates as mdates
 import numpy as np
 import pandas as pd
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 # ---------------------------------------------------------------------------
 # Logging Setup
@@ -115,6 +118,7 @@ class DualTimeframeConfig(BaseModel):
 
 class MacroFilterConfig(BaseModel):
     enabled: bool = True
+    auto_download: bool = True
     btc_drop_sigma: float = 2.0
     btc_lookback_hours: int = 24
     suppression_duration_bars: int = 12
@@ -343,15 +347,23 @@ class DataIngestor:
 
     def load_large_trades(
         self,
-        rolling_thresholds: Optional[pd.Series] = None,
     ) -> List[pd.DataFrame]:
-        """Load raw large trades using dynamic notional thresholds.
+        """Detect large individual trades using a rolling 30-day percentile.
 
-        If rolling_thresholds is provided (indexed by bar timestamp), each bar's
-        threshold is applied to trades in that time window. Otherwise falls back
-        to a single static percentile across the full year.
+        The percentile is computed on INDIVIDUAL trade notionals (price x qty),
+        not bar aggregates. Threshold(t) = median of daily p99 values over the
+        trailing 30 days, shifted by one day (strictly historical, no lookahead).
+        Days before the minimum-history warmup produce no detections.
         """
+        pct = self.config.thresholds.percentile / 100.0
+        window_days = self.config.thresholds.rolling_window_days
+        min_days = max(3, min(self.config.thresholds.min_samples, 30))
+        use_notional = self.config.thresholds.use_notional
+
         all_large: List[pd.DataFrame] = []
+        daily_p99_frames: List[pd.Series] = []
+        total_detected = 0
+        warmup_skipped = 0
 
         for m in range(1, 13):
             fp = self.paths.agg_trades_dir / f"{self.config.symbol}-aggTrades-{self.config.data.year}-{m:02d}.zip"
@@ -362,45 +374,68 @@ class DataIngestor:
                 df = pd.read_csv(io.BytesIO(zf.read(zf.namelist()[0])), dtype=AGGTRADE_DTYPES)
 
             df["time"] = pd.to_datetime(df["transact_time"], unit="ms", utc=True)
-            df["notional_usd"] = (df["price"] * df["quantity"]).astype("float32")
+            df["notional_usd"] = (df["price"].astype("float64") * df["quantity"].astype("float64"))
             df["direction"] = np.where(~df["is_buyer_maker"], "BUY", "SELL")
+            df["size_metric"] = df["notional_usd"] if use_notional else df["quantity"].astype("float64")
 
-            if self.config.thresholds.use_notional:
-                df["size_metric"] = df["notional_usd"]
-            else:
-                df["size_metric"] = df["quantity"]
+            # Daily p99 of individual trade sizes (cheap: groupby on ~31 keys).
+            day_key = df["time"].dt.floor("D")
+            daily_p99_frames.append(
+                df.groupby(day_key)["size_metric"].quantile(pct).rename("p99")
+            )
 
-            if rolling_thresholds is not None and not rolling_thresholds.empty:
-                df["bar_time"] = df["time"].dt.floor(self.config.dual_timeframe.output_timeframe)
-                df = df.merge(
-                    rolling_thresholds.rename("threshold"),
-                    left_on="bar_time",
-                    right_index=True,
-                    how="left",
-                )
-                df["threshold"] = df["threshold"].ffill()
-                df["threshold"] = df["threshold"].bfill()
-                if df["threshold"].isna().any():
-                    fallback_thresh = df["size_metric"].quantile(
-                        self.config.thresholds.percentile / 100
-                    )
-                    df["threshold"] = df["threshold"].fillna(fallback_thresh)
-                big = df[df["size_metric"] >= df["threshold"]].copy()
-                big["threshold_at_time"] = big["threshold"]
-            else:
-                static_thresh = df["size_metric"].quantile(
-                    self.config.thresholds.percentile / 100
-                )
-                big = df[df["size_metric"] >= static_thresh].copy()
-                big["threshold_at_time"] = static_thresh
+            # Build strictly-historical threshold series from all daily p99s so far.
+            daily = pd.concat(daily_p99_frames)
+            daily = daily[~daily.index.duplicated(keep="last")].sort_index()
+            full_days = pd.date_range(daily.index.min(), daily.index.max(), freq="D", tz="UTC")
+            p99_full = daily.reindex(full_days).ffill()
+            thr_daily = (
+                p99_full.rolling(f"{window_days}D", min_periods=min_days).median().shift(1)
+            )
+
+            df["_day"] = day_key
+            df = df.merge(thr_daily.rename("threshold"), left_on="_day", right_index=True, how="left")
+
+            warmup_mask = df["threshold"].isna()
+            warmup_skipped += int(warmup_mask.sum())
+
+            big = df[(~warmup_mask) & (df["size_metric"] >= df["threshold"])].copy()
+            big["threshold_at_time"] = big["threshold"]
 
             if len(big) > 0:
-                all_large.append(big[["time", "price", "quantity", "notional_usd", "direction", "size_metric", "threshold_at_time"]])
+                total_detected += len(big)
+                all_large.append(
+                    big[[
+                        "time", "price", "quantity", "notional_usd",
+                        "direction", "size_metric", "threshold_at_time",
+                    ]]
+                )
 
-            self.logger.info("  Month %02d: %d large trades (threshold dynamic)", m, len(big))
+            thr_min = float(thr_daily.dropna().min()) if thr_daily.notna().any() else 0.0
+            thr_max = float(thr_daily.dropna().max()) if thr_daily.notna().any() else 0.0
+            if use_notional:
+                self.logger.info(
+                    "  Month %02d: %d large trades (thr range $%s - $%s)",
+                    m, len(big), f"{thr_min:,.0f}", f"{thr_max:,.0f}",
+                )
+            else:
+                self.logger.info(
+                    "  Month %02d: %d large trades (thr range %.1f - %.1f SOL)",
+                    m, len(big), thr_min, thr_max,
+                )
 
-            del df
+            del df, big
             gc.collect()
+
+        metric_label = "USD notional" if use_notional else "base quantity"
+        self.logger.info(
+            "Large-trade detection: %d trades >= rolling %d-day p%.0f (%s); %d trades skipped during warmup",
+            total_detected,
+            window_days,
+            self.config.thresholds.percentile,
+            metric_label,
+            warmup_skipped,
+        )
 
         return all_large
 
@@ -410,7 +445,9 @@ class DataIngestor:
 # ---------------------------------------------------------------------------
 
 class MacroDataIngestor:
-    """Load BTC/USDT klines for macro correlation overlay."""
+    """Load (and optionally auto-download) BTC/USDT klines for macro overlay."""
+
+    VISION_BASE_URL = "https://data.binance.vision/data/futures/um/monthly/klines"
 
     def __init__(
         self,
@@ -422,8 +459,62 @@ class MacroDataIngestor:
         self.config = config
         self.logger = logger
 
+    @property
+    def _btc_dir(self) -> Path:
+        return self.paths.btc_klines_dir / self.config.dual_timeframe.macro_filter_timeframe
+
+    def _month_file(self, month: int) -> Path:
+        symbol = self.config.btc_symbol
+        tf = self.config.dual_timeframe.macro_filter_timeframe
+        name = f"{symbol}-{tf}-{self.config.data.year}-{month:02d}.zip"
+        return self._btc_dir / name
+
+    def ensure_btc_data(self) -> None:
+        """Download missing monthly kline ZIPs from Binance Vision."""
+        if not self.config.macro_filter.enabled or not self.config.macro_filter.auto_download:
+            return
+
+        tf = self.config.dual_timeframe.macro_filter_timeframe
+        self._btc_dir.mkdir(parents=True, exist_ok=True)
+
+        for m in range(1, 13):
+            dest = self._month_file(m)
+            if dest.exists():
+                continue
+            url = (
+                f"{self.VISION_BASE_URL}/{self.config.btc_symbol}/{tf}/{dest.name}"
+            )
+            self.logger.info("  Downloading %s ...", dest.name)
+            if self._download_file(url, dest):
+                size_mb = dest.stat().st_size / (1024 * 1024)
+                self.logger.info("  [OK] %.1f MB", size_mb)
+            else:
+                self.logger.warning("  [FAIL] Could not download %s", url)
+
+    @staticmethod
+    def _download_file(url: str, dest: Path, retries: int = 2, timeout_s: int = 60) -> bool:
+        tmp = dest.with_suffix(".zip.part")
+        for attempt in range(1, retries + 1):
+            try:
+                with urllib.request.urlopen(url, timeout=timeout_s) as resp, open(tmp, "wb") as out:
+                    while True:
+                        chunk = resp.read(1024 * 256)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                tmp.replace(dest)
+                return True
+            except (urllib.error.URLError, OSError) as exc:
+                if attempt < retries:
+                    time_mod.sleep(2)
+                else:
+                    logging.getLogger("aggressive_trades").debug("Download error: %s", exc)
+        if tmp.exists():
+            tmp.unlink()
+        return False
+
     def load_btc_klines(self) -> pd.DataFrame:
-        btc_dir = self.paths.btc_klines_dir
+        btc_dir = self._btc_dir
         if not btc_dir.exists():
             self.logger.warning("BTC klines directory not found: %s", btc_dir)
             return pd.DataFrame()
@@ -432,7 +523,7 @@ class MacroDataIngestor:
         frames: List[pd.DataFrame] = []
 
         for m in range(1, 13):
-            fp = btc_dir / f"BTCUSDT-{self.config.dual_timeframe.macro_timeframe}-{year}-{m:02d}.zip"
+            fp = self._month_file(m)
             if not fp.exists():
                 self.logger.warning("Missing BTC kline: %s", fp)
                 continue
@@ -475,42 +566,6 @@ class MicrostructureCalculator:
     def __init__(self, config: PipelineConfig, logger: logging.Logger) -> None:
         self.config = config
         self.logger = logger
-
-    def compute_rolling_notional_thresholds(
-        self,
-        agg: pd.DataFrame,
-    ) -> pd.Series:
-        """Compute rolling N-day 99th percentile of notional USD volume.
-
-        Returns a Series indexed by bar time with the threshold at each point.
-        Uses shift(1) to prevent lookahead bias.
-        """
-        window = self.config.thresholds.rolling_window_days
-        min_s = self.config.thresholds.min_samples
-
-        if self.config.thresholds.use_notional:
-            series = agg["notional_usd"]
-        else:
-            series = agg["total_vol"]
-
-        shifted = series.shift(1)
-
-        rolling_q = shifted.rolling(
-            window=f"{window}D",
-            min_periods=min_s,
-        ).quantile(self.config.thresholds.percentile / 100.0)
-
-        self.logger.info(
-            "Computed rolling %d-day %dth percentile thresholds (min_samples=%d)",
-            window,
-            self.config.thresholds.percentile,
-            min_s,
-        )
-
-        valid_pct = rolling_q.notna().mean() * 100
-        self.logger.info("  Threshold coverage: %.1f%% of bars", valid_pct)
-
-        return rolling_q
 
     def handle_gaps(self, agg: pd.DataFrame) -> pd.DataFrame:
         """Forward-fill/backfill missing bars to prevent zero-volume interpretation."""
@@ -738,11 +793,11 @@ class SignalGenerator:
 
         return agg
 
-    def compute_tca_cost(self) -> float:
-        """Compute one-way transaction cost in percentage."""
-        fee = self.config.execution.taker_fee_pct
-        slippage = self.config.execution.slippage_bps / 100.0
-        return fee + slippage
+    def compute_tca_cost_bps(self) -> float:
+        """Round-trip taker cost in basis points (fee + slippage, both ways)."""
+        fee_bps = self.config.execution.taker_fee_pct * 100.0
+        slip_bps = self.config.execution.slippage_bps
+        return (fee_bps + slip_bps) * self.config.execution.round_trip_multiplier
 
     def generate_signals(
         self,
@@ -755,47 +810,52 @@ class SignalGenerator:
         agg["has_large_trade"] = False
         agg["large_trade_size"] = 0.0
 
+        out_tf = self.config.dual_timeframe.output_timeframe
         for lt_df in large_trades:
-            lt_df = lt_df.copy()
-            lt_df["bar_time"] = lt_df["time"].dt.floor(self.config.dual_timeframe.output_timeframe)
-            agg_idx = agg.index
-            for bar_t in lt_df["bar_time"].unique():
-                if bar_t in agg_idx:
-                    mask = lt_df["bar_time"] == bar_t
-                    agg.loc[bar_t, "has_large_trade"] = True
-                    agg.loc[bar_t, "large_trade_size"] = lt_df.loc[mask, "size_metric"].max()
+            bar_key = lt_df["time"].dt.floor(out_tf)
+            per_bar_max = lt_df.groupby(bar_key)["size_metric"].max()
+            common = per_bar_max.index.intersection(agg.index)
+            if common.empty:
+                continue
+            agg.loc[common, "has_large_trade"] = True
+            agg.loc[common, "large_trade_size"] = np.maximum(
+                agg.loc[common, "large_trade_size"].astype("float64"),
+                per_bar_max.loc[common].to_numpy(),
+            )
+
+        buy_edge = (
+            agg["taker_buy_pct"].clip(lower=0.5) - 0.5
+        ).mul(200).clip(lower=0)
+        sell_edge = (
+            0.5 - agg["taker_sell_pct"].clip(upper=0.5)
+        ).mul(200).clip(lower=0)
 
         agg["raw_aggression_score"] = (
             agg["abs_imbalance"] * 50
-            + agg["taker_buy_pct"].clip(lower=0.5).sub(0.5).mul(100).clip(lower=0)
-            + agg["has_large_trade"].astype(float) * 20
-        ).clip(0, 100).astype("float32")
+            + np.maximum(buy_edge, sell_edge)
+            + agg["has_large_trade"].astype("float64") * 20
+        ).clip(0, 100)
 
-        agg["spike_bonus"] = np.where(
-            agg.get("is_spike", pd.Series(False, index=agg.index)),
-            15.0,
-            0.0,
-        ).astype("float32")
+        spike_flag = agg.get("is_spike", pd.Series(False, index=agg.index))
+        agg["spike_bonus"] = np.where(spike_flag, 15.0, 0.0)
 
         agg["aggression_score"] = (
             agg["raw_aggression_score"] + agg["spike_bonus"]
         ).clip(0, 100).astype("float32")
 
-        tca_cost = self.compute_tca_cost()
-        rt_cost = tca_cost * self.config.execution.round_trip_multiplier
-        min_move = self.config.execution.min_expected_move_bps / 100.0
+        # TCA in true basis points: imbalance x 10000 = expected edge in bps.
+        rt_cost_bps = self.compute_tca_cost_bps()
+        min_move_bps = self.config.execution.min_expected_move_bps
 
         agg["direction"] = np.where(
             agg["net_imbalance"] > 0, "BUY",
             np.where(agg["net_imbalance"] < 0, "SELL", "NEUTRAL"),
         )
 
-        agg["slippage_cost_pct"] = rt_cost
-        agg["gross_expected_move_bps"] = (
-            agg["abs_imbalance"] * 100
-        )
-        agg["net_expected_move_bps"] = agg["gross_expected_move_bps"] - (rt_cost * 100)
-        agg["cost_viable"] = agg["net_expected_move_bps"] > (min_move * 100)
+        agg["slippage_cost_pct"] = rt_cost_bps / 100.0
+        agg["gross_expected_move_bps"] = agg["abs_imbalance"] * 10_000.0
+        agg["net_expected_move_bps"] = agg["gross_expected_move_bps"] - rt_cost_bps
+        agg["cost_viable"] = agg["net_expected_move_bps"] > min_move_bps
 
         agg["signal_active"] = (
             (agg["aggression_score"] >= self.config.signals.aggression_score_min)
@@ -803,12 +863,18 @@ class SignalGenerator:
             & (agg["cost_viable"])
         )
 
-        signal_count = agg["signal_active"].sum()
+        signal_count = int(agg["signal_active"].sum())
         self.logger.info(
-            "Signals generated: %d active out of %d bars (%.1f%%)",
+            "Signals generated: %d active out of %d bars (%.2f%%)",
             signal_count,
             len(agg),
             signal_count / len(agg) * 100,
+        )
+        self.logger.info(
+            "TCA proxy: round-trip cost %.1f bps (%.1f%%), min viable edge %.1f bps",
+            rt_cost_bps,
+            rt_cost_bps / 100.0,
+            min_move_bps,
         )
 
         return agg
@@ -825,6 +891,8 @@ class SignalGenerator:
 
 class Visualizer:
     """Generate multi-panel analysis charts."""
+
+    MAX_LARGE_MARKERS = 20_000
 
     def __init__(self, config: PipelineConfig, logger: logging.Logger) -> None:
         self.config = config
@@ -854,6 +922,12 @@ class Visualizer:
         ax.fill_between(agg.index, agg["low"], agg["high"], alpha=0.08, color="gray")
 
         all_large = pd.concat(large) if large else pd.DataFrame()
+        if not all_large.empty and len(all_large) > self.MAX_LARGE_MARKERS:
+            all_large = all_large.nlargest(self.MAX_LARGE_MARKERS, "size_metric")
+            self.logger.info(
+                "Plotting top %d of large trades (downsampled for rendering)",
+                self.MAX_LARGE_MARKERS,
+            )
         if not all_large.empty:
             buys = all_large[all_large["direction"] == "BUY"]
             sells = all_large[all_large["direction"] == "SELL"]
@@ -998,42 +1072,39 @@ class Pipeline:
         self.logger.info("[2/7] Handling data gaps...")
         agg = self.calculator.handle_gaps(agg)
 
-        # Phase 2: Compute rolling thresholds (no lookahead)
-        self.logger.info("")
-        self.logger.info("[3/7] Computing dynamic notional thresholds...")
-        rolling_thresholds = self.calculator.compute_rolling_notional_thresholds(agg)
-
         # Aggregate to output timeframe for features/signals
         self.logger.info("")
-        self.logger.info("[4/7] Aggregating to output timeframe (%s)...", self.config.dual_timeframe.output_timeframe)
+        self.logger.info("[3/7] Aggregating to output timeframe (%s)...", self.config.dual_timeframe.output_timeframe)
         agg_output = self._resample_to_output(agg)
+        del agg
+        gc.collect()
         self.logger.info("  Output bars: %s", f"{len(agg_output):,}")
 
-        # Phase 2: Seasonality-adjusted volume Z-score
+        # Phase 2: Seasonality-adjusted volume Z-score + aggression features
         self.logger.info("")
-        self.logger.info("[5/7] Computing seasonality-adjusted volume Z-scores...")
+        self.logger.info("[4/7] Computing seasonality-adjusted volume Z-scores...")
         agg_output = self.calculator.compute_seasonal_volume_zscore(agg_output)
-
-        # Compute aggression features
         agg_output = self.calculator.compute_aggression_features(agg_output)
 
-        # BTC macro overlay
+        # BTC macro overlay (auto-downloads missing months if enabled)
         self.logger.info("")
-        self.logger.info("[6/7] Loading BTC macro data...")
+        self.logger.info("[5/7] Loading BTC macro data...")
+        self.macro_ingestor.ensure_btc_data()
         btc = self.macro_ingestor.load_btc_klines()
         if not btc.empty:
             btc = self.calculator.compute_btc_features(btc)
 
-        # Load large trades
+        # Large trades with dynamic per-trade thresholds, then signals
         self.logger.info("")
-        self.logger.info("[7/7] Detecting large trades and generating signals...")
-        large_raw = self.ingestor.load_large_trades(rolling_thresholds)
+        self.logger.info("[6/7] Detecting large trades (rolling %d-day p%.0f)...",
+                         self.config.thresholds.rolling_window_days,
+                         self.config.thresholds.percentile)
+        large_raw = self.ingestor.load_large_trades()
         all_large = pd.concat(large_raw) if large_raw else pd.DataFrame()
 
-        # Merge macro filter
+        self.logger.info("")
+        self.logger.info("[7/7] Merging macro filter and generating signals...")
         agg_output = self.signal_gen.merge_macro_filter(agg_output, btc)
-
-        # Generate signals
         agg_output = self.signal_gen.generate_signals(agg_output, large_raw)
 
         # Summary
@@ -1093,8 +1164,9 @@ class Pipeline:
         large: pd.DataFrame,
         btc: pd.DataFrame,
     ) -> None:
-        total_buy = agg["buy_vol"].sum()
-        total_sell = agg["sell_vol"].sum()
+        # float64 accumulation avoids float32 rounding drift on yearly sums.
+        total_buy = agg["buy_vol"].astype("float64").sum()
+        total_sell = agg["sell_vol"].astype("float64").sum()
         total = total_buy + total_sell
 
         self.logger.info("")
